@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="description" content="Intercambia caras entre dos fotos directamente en tu teléfono. 100% privado y procesado localmente en tu dispositivo." />
+  <meta name="description" content="Intercambia caras entre dos fotos con IA de 478 puntos faciales 3D y fusión Poisson sin costuras, 100% privado en tu teléfono." />
   <meta name="theme-color" content="#0f766e" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>FaceSwap Studio — Intercambio de Caras</title>
+  <title>FaceSwap Studio AI — 478 Puntos &amp; Fusión Poisson</title>
   <link rel="icon" type="image/svg+xml" href="icon.svg" />
   <link rel="manifest" href="manifest.json" />
   <link rel="stylesheet" href="styles.css" />
@@ -28,9 +28,12 @@
             <path d="M6 21v-4"></path>
           </svg>
         </div>
-        <div>
-          <h1>FaceSwap</h1>
-          <p>Privado · En tu teléfono</p>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>FaceSwap AI</h1>
+            <span id="aiBadge" class="ai-badge loading">Cargando IA...</span>
+          </div>
+          <p>478 puntos 3D · Fusión Poisson local</p>
         </div>
       </div>
 
@@ -44,7 +47,7 @@
     </header>
 
     <!-- Photo Pickers + Swap Direction -->
-    <section aria-label="Selección de fotos" style="display:flex;flex-direction:column;gap:10px;">
+    <section aria-label="Selección de fotos" class="stack-sm">
       <div class="photo-grid">
         <!-- Slot A -->
         <div class="photo-card">
@@ -109,9 +112,9 @@
 
     <!-- Empty State -->
     <section id="emptyState" class="card empty-card">
-      <h2>Selecciona 2 fotos para comenzar</h2>
+      <h2>Intercambio facial con IA de 478 puntos</h2>
       <p>
-        Toca <strong>Foto A</strong> y <strong>Foto B</strong> para abrir tu galería o cámara. Todo se procesa localmente en tu teléfono sin subir tus imágenes.
+        Sube 2 retratos desde tu teléfono. El modelo detecta ojos, cejas, nariz, labios y mandíbula en 3D, deforma la malla facial completa e iguala iluminación y piel con fusión Poisson sin costuras.
       </p>
       <button id="btnDemoEmpty" type="button" class="btn btn-primary" style="padding:10px 18px;font-size:13px;">
         Probar con fotos de ejemplo
@@ -119,26 +122,32 @@
     </section>
 
     <!-- Workspace -->
-    <main id="workspace" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+    <main id="workspace" class="hidden stack-md">
       <div class="workspace-bar">
         <div class="segmented compact">
-          <button id="tabAlign" type="button" class="seg-btn active">1. Alinear</button>
+          <button id="tabAlign" type="button" class="seg-btn active">1. Malla IA</button>
           <button id="tabResult" type="button" class="seg-btn">2. Resultado</button>
         </div>
         <button id="btnSwapNow" type="button" class="btn btn-primary">Intercambiar</button>
       </div>
 
-      <!-- TAB 1: ALIGN -->
-      <section id="panelAlign" style="display:flex;flex-direction:column;gap:10px;">
+      <!-- TAB 1: AI MESH / MULTI-FACE PICKER / MANUAL FALLBACK -->
+      <section id="panelAlign" class="stack-sm">
         <div class="row-between">
           <div class="row-group">
             <button id="editSelectA" type="button" class="btn btn-primary">Foto A</button>
             <button id="editSelectB" type="button" class="btn">Foto B</button>
           </div>
           <div class="row-group">
-            <button id="btnAutoDetect" type="button" class="btn btn-secondary">Auto-detectar</button>
-            <button id="btnCenterFace" type="button" class="btn">Centrar</button>
+            <button id="btnToggleMesh" type="button" class="btn btn-secondary">Malla</button>
+            <button id="btnAutoDetect" type="button" class="btn btn-secondary">Re-escanear IA</button>
           </div>
+        </div>
+
+        <!-- Multi-face picker bar (shown automatically when >1 face detected) -->
+        <div id="facePickerBar" class="face-picker-bar hidden">
+          <span class="face-picker-label">Persona detectada:</span>
+          <div id="facePickerBtns" class="row-group"></div>
         </div>
 
         <div class="card">
@@ -146,11 +155,14 @@
             <canvas id="alignCanvas" class="main-canvas touch-canvas"></canvas>
             <canvas id="loupeCanvas" width="96" height="96" class="loupe-canvas hidden"></canvas>
             <div id="alignPlaceholder" class="placeholder-msg hidden">
-              Selecciona esta foto para ajustar los puntos de la cara.
+              Selecciona esta foto para analizar los 478 puntos faciales.
+            </div>
+            <div id="detectingOverlay" class="processing-overlay hidden">
+              <span class="processing-pill">Analizando 478 puntos 3D...</span>
             </div>
           </div>
           <div class="hint-row">
-            <span>Arrastra los 3 puntos sobre <strong>Ojo Izq (I)</strong>, <strong>Ojo Der (D)</strong> y <strong>Boca (B)</strong>, o mueve el óvalo.</span>
+            <span id="alignHint">Malla facial 3D detectada automáticamente. Si hay varias personas, toca la cara que deseas usar.</span>
             <span id="detectStatus" class="status-pill"></span>
           </div>
         </div>
@@ -160,8 +172,8 @@
         </button>
       </section>
 
-      <!-- TAB 2: RESULT -->
-      <section id="panelResult" class="hidden" style="display:flex;flex-direction:column;gap:12px;">
+      <!-- TAB 2: RESULT & STUDIO BLENDING CONTROLS -->
+      <section id="panelResult" class="hidden stack-md">
         <div id="doubleViewBar" class="segmented hidden">
           <button data-dview="resB" type="button" class="seg-btn dview-btn active">En Foto B</button>
           <button data-dview="resA" type="button" class="seg-btn dview-btn">En Foto A</button>
@@ -170,7 +182,7 @@
 
         <div class="card">
           <div class="row-between">
-            <span id="resultLabel" style="font-size:12.5px;font-weight:600;color:var(--muted);">Resultado</span>
+            <span id="resultLabel" class="result-label">Resultado</span>
             <button id="btnToggleCompare" type="button" class="btn btn-secondary">Comparar</button>
           </div>
 
@@ -184,10 +196,10 @@
                   </div>
                 </div>
                 <span class="compare-tag left">Original</span>
-                <span class="compare-tag right">FaceSwap</span>
+                <span class="compare-tag right">FaceSwap AI</span>
               </div>
               <div id="processingBadge" class="processing-overlay hidden">
-                <span class="processing-pill">Mezclando caras...</span>
+                <span class="processing-pill">Procesando fusión Poisson...</span>
               </div>
             </div>
           </div>
@@ -207,13 +219,14 @@
           </div>
         </div>
 
-        <!-- Sliders -->
+        <!-- Studio Fine-Tuning Sliders -->
         <div class="card">
           <div class="sliders-header">
-            <span class="sliders-title">Ajustes de fusión</span>
+            <span class="sliders-title">Motor de fusión</span>
             <div class="row-group">
               <div class="segmented compact">
-                <button data-bmode="multiband" type="button" class="seg-btn bmode-btn active">Natural</button>
+                <button data-bmode="poisson" type="button" class="seg-btn bmode-btn active">Poisson IA</button>
+                <button data-bmode="multiband" type="button" class="seg-btn bmode-btn">Multibanda</button>
                 <button data-bmode="classic" type="button" class="seg-btn bmode-btn">Clásico</button>
               </div>
               <label class="check-label">
@@ -226,26 +239,42 @@
           <div class="sliders-grid">
             <label class="slider-item">
               <div class="slider-label-row">
-                <span>Igualar tono de piel</span>
-                <span id="valColor" class="slider-val">88%</span>
+                <span>Igualar tono de piel (LAB)</span>
+                <span id="valColor" class="slider-val">92%</span>
               </div>
-              <input id="rngColor" type="range" min="0" max="100" value="88" />
+              <input id="rngColor" type="range" min="0" max="100" value="92" />
             </label>
 
             <label class="slider-item">
               <div class="slider-label-row">
-                <span>Suavizado de borde</span>
-                <span id="valFeather" class="slider-val">45%</span>
+                <span>Iluminación y sombras 3D</span>
+                <span id="valLight" class="slider-val">75%</span>
               </div>
-              <input id="rngFeather" type="range" min="10" max="100" value="45" />
+              <input id="rngLight" type="range" min="0" max="100" value="75" />
             </label>
 
             <label class="slider-item">
               <div class="slider-label-row">
-                <span>Tamaño de máscara</span>
-                <span id="valScale" class="slider-val">100%</span>
+                <span>Ajuste de contorno facial</span>
+                <span id="valScale" class="slider-val">94%</span>
               </div>
-              <input id="rngScale" type="range" min="75" max="125" value="100" />
+              <input id="rngScale" type="range" min="78" max="106" value="94" />
+            </label>
+
+            <label class="slider-item">
+              <div class="slider-label-row">
+                <span>Suavizado de bordes</span>
+                <span id="valFeather" class="slider-val">38%</span>
+              </div>
+              <input id="rngFeather" type="range" min="10" max="90" value="38" />
+            </label>
+
+            <label class="slider-item">
+              <div class="slider-label-row">
+                <span>Nitidez de detalles</span>
+                <span id="valSharp" class="slider-val">30%</span>
+              </div>
+              <input id="rngSharp" type="range" min="0" max="100" value="30" />
             </label>
 
             <label class="slider-item">
@@ -304,6 +333,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>
