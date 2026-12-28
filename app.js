@@ -28,12 +28,13 @@ const state = {
   compareOn: false,
   comparePos: 0.5,
   params: {
-    blendMode: 'poisson', // 'poisson' | 'multiband' | 'classic'
-    colorMatch: 0.92,
-    lightMatch: 0.75,
-    maskScale: 0.94,
-    feather: 0.38,
-    sharpness: 0.30,
+    blendMode: 'multiband', // 'multiband' | 'poisson' | 'classic'
+    conform: 0.18,
+    colorMatch: 0.86,
+    lightMatch: 0.42,
+    maskScale: 0.92,
+    feather: 0.44,
+    sharpness: 0.25,
     opacity: 1.0,
     brightness: 0,
     flip: false,
@@ -109,6 +110,7 @@ const el = {
   btnCloseCam: document.getElementById('btnCloseCam'),
   btnSnapCam: document.getElementById('btnSnapCam'),
   chkFlip: document.getElementById('chkFlip'),
+  rngConform: document.getElementById('rngConform'),
   rngColor: document.getElementById('rngColor'),
   rngLight: document.getElementById('rngLight'),
   rngScale: document.getElementById('rngScale'),
@@ -116,6 +118,7 @@ const el = {
   rngSharp: document.getElementById('rngSharp'),
   rngOpacity: document.getElementById('rngOpacity'),
   rngBright: document.getElementById('rngBright'),
+  valConform: document.getElementById('valConform'),
   valColor: document.getElementById('valColor'),
   valLight: document.getElementById('valLight'),
   valScale: document.getElementById('valScale'),
@@ -761,7 +764,10 @@ function solveDeltaPoissonMultigrid(src, dst, softMask, w, h) {
     }
 
     const iters = lvl === levels.length - 1 ? 56 : (lvl === 0 ? 18 : 24);
-    const omega = 1.65;
+    const omega = 1.62;
+    // Gentle screening at fine level anchors eye/teeth color while keeping boundaries C1-seamless
+    const screen = lvl === 0 ? 0.0022 : 0;
+    const invDenom = 1 / (4 + screen);
     for (let it = 0; it < iters; it++) {
       // Red-Black Gauss-Seidel SOR sweeps
       for (let parity = 0; parity < 2; parity++) {
@@ -771,7 +777,8 @@ function solveDeltaPoissonMultigrid(src, dst, softMask, w, h) {
           for (; x < lw - 1; x += 2) {
             const i = row + x;
             if (!om[i]) continue;
-            const target = 0.25 * (nextSol[i - 1] + nextSol[i + 1] + nextSol[i - lw] + nextSol[i + lw] - rhs[i]);
+            const anchor = screen > 0 ? (screen * softMask[i] * d[i]) : 0;
+            const target = invDenom * (nextSol[i - 1] + nextSol[i + 1] + nextSol[i - lw] + nextSol[i + lw] - rhs[i] + anchor);
             nextSol[i] += omega * (target - nextSol[i]);
           }
         }
@@ -812,38 +819,230 @@ function multibandBlendChannel(src, dst, m0, m1, m2, m3, w, h, r1, r2, r3) {
 }
 
 // ------------------------------------------------------------------
-// 4. 468-POINT PIECEWISE AFFINE MESH WARPER & POLYGON FACE MASK
+// 4. PROCRUSTES IDENTITY-PRESERVING + WATERTIGHT BOWYER-WATSON DELAUNAY WARPER
 // ------------------------------------------------------------------
-function warpFaceMeshAI(srcPx, srcW, srcH, srcPtsNorm, dstPtsNorm, dstW, dstH, rx0, ry0, rw, rh) {
+
+// Curated canonical MediaPipe landmarks: preserves exact facial features cleanly with zero folded triangles
+const FEATURE_CORE_INDICES = [
+  // Left & right eye corners + top/bottom lids (clean 4 anchors per eye)
+  33, 159, 133, 145,
+  362, 386, 263, 374,
+  // Left & right eyebrows
+  70, 105, 107, 46, 52, 55,
+  300, 334, 336, 276, 282, 285,
+  // Nose bridge, tip & wings
+  168, 6, 4, 1, 2, 98, 327,
+  // Outer lips (clean 8-point loop, avoids stretching inner teeth)
+  61, 37, 0, 267, 291, 314, 17, 84,
+];
+
+// Intermediate cheek/forehead/chin ring (smoothly bridges rigid inner features to target jawline)
+const MID_RING_INDICES = [151, 9, 50, 280, 123, 352, 205, 425, 199];
+
+// Stable anchor subset for optimal 2D Procrustes similarity (scale + rotation + translation)
+const PROCRUSTES_ANCHORS = [
+  [33, 2.2], [133, 2.2], [362, 2.2], [263, 2.2],
+  [159, 1.5], [145, 1.5], [386, 1.5], [374, 1.5],
+  [168, 2.0], [6, 1.8], [1, 1.8], [2, 1.4],
+  [105, 1.0], [334, 1.0], [61, 1.2], [291, 1.2], [0, 1.0], [17, 1.0],
+];
+
+function solveProcrustesSimilarity(srcPtsNorm, srcW, srcH, dstPtsNorm, dstW, dstH, rx0, ry0) {
+  let wSum = 0, sxM = 0, syM = 0, dxM = 0, dyM = 0;
+  for (const [idx, w] of PROCRUSTES_ANCHORS) {
+    sxM += srcPtsNorm[idx].x * srcW * w;
+    syM += srcPtsNorm[idx].y * srcH * w;
+    dxM += (dstPtsNorm[idx].x * dstW - rx0) * w;
+    dyM += (dstPtsNorm[idx].y * dstH - ry0) * w;
+    wSum += w;
+  }
+  sxM /= wSum; syM /= wSum; dxM /= wSum; dyM /= wSum;
+
+  let denom = 0, numA = 0, numB = 0;
+  for (const [idx, w] of PROCRUSTES_ANCHORS) {
+    const sx = srcPtsNorm[idx].x * srcW - sxM;
+    const sy = srcPtsNorm[idx].y * srcH - syM;
+    const dx = (dstPtsNorm[idx].x * dstW - rx0) - dxM;
+    const dy = (dstPtsNorm[idx].y * dstH - ry0) - dyM;
+    denom += w * (sx * sx + sy * sy);
+    numA += w * (sx * dx + sy * dy);
+    numB += w * (sx * dy - sy * dx);
+  }
+  const a = numA / Math.max(1e-6, denom);
+  const b = numB / Math.max(1e-6, denom);
+  const tx = dxM - (a * sxM - b * syM);
+  const ty = dyM - (b * sxM + a * syM);
+  const det = Math.max(1e-6, a * a + b * b);
+
+  return {
+    forward(sx, sy) {
+      return { x: a * sx - b * sy + tx, y: b * sx + a * sy + ty };
+    },
+    inverse(dx, dy) {
+      const ux = dx - tx, uy = dy - ty;
+      return { x: (a * ux + b * uy) / det, y: (-b * ux + a * uy) / det };
+    },
+  };
+}
+
+// Exact Bowyer-Watson 2D Delaunay Triangulation (watertight, zero holes over eyes/mouth)
+function delaunay2D(pts) {
+  const n = pts.length;
+  if (n < 3) return [];
+
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (let i = 0; i < n; i++) {
+    if (pts[i].x < minX) minX = pts[i].x;
+    if (pts[i].y < minY) minY = pts[i].y;
+    if (pts[i].x > maxX) maxX = pts[i].x;
+    if (pts[i].y > maxY) maxY = pts[i].y;
+  }
+  const span = Math.max(maxX - minX, maxY - minY, 10) * 10;
+  const midX = (minX + maxX) * 0.5;
+  const midY = (minY + maxY) * 0.5;
+
+  const allPts = pts.concat([
+    { x: midX - span, y: midY - span },
+    { x: midX,        y: midY + span * 2 },
+    { x: midX + span, y: midY - span },
+  ]);
+
+  function makeTri(i0, i1, i2) {
+    const p0 = allPts[i0], p1 = allPts[i1], p2 = allPts[i2];
+    const ax = p0.x, ay = p0.y, bx = p1.x, by = p1.y, cx = p2.x, cy = p2.y;
+    const d = 2 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if (Math.abs(d) < 1e-8) return null;
+    const a2 = ax * ax + ay * ay, b2 = bx * bx + by * by, c2 = cx * cx + cy * cy;
+    const ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    const uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    const r2 = (ax - ux) * (ax - ux) + (ay - uy) * (ay - uy);
+    return { a: i0, b: i1, c: i2, ux, uy, r2 };
+  }
+
+  let tris = [makeTri(n, n + 1, n + 2)].filter(Boolean);
+
+  for (let pIdx = 0; pIdx < n; pIdx++) {
+    const p = allPts[pIdx];
+    const bad = [];
+    const good = [];
+    for (let t = 0; t < tris.length; t++) {
+      const tr = tris[t];
+      const dx = p.x - tr.ux, dy = p.y - tr.uy;
+      if (dx * dx + dy * dy <= tr.r2 + 1e-6) bad.push(tr);
+      else good.push(tr);
+    }
+
+    // Collect boundary edges (edges appearing only once among bad triangles)
+    const edgeCount = new Map();
+    const edgeList = [];
+    function addEdge(u, v) {
+      const key = u < v ? `${u}_${v}` : `${v}_${u}`;
+      edgeCount.set(key, (edgeCount.get(key) || 0) + 1);
+      edgeList.push([u, v, key]);
+    }
+    for (let i = 0; i < bad.length; i++) {
+      const tr = bad[i];
+      addEdge(tr.a, tr.b);
+      addEdge(tr.b, tr.c);
+      addEdge(tr.c, tr.a);
+    }
+
+    tris = good;
+    for (let i = 0; i < edgeList.length; i++) {
+      const [u, v, key] = edgeList[i];
+      if (edgeCount.get(key) === 1) {
+        const nt = makeTri(u, v, pIdx);
+        if (nt) tris.push(nt);
+      }
+    }
+  }
+
+  const out = [];
+  for (let i = 0; i < tris.length; i++) {
+    const tr = tris[i];
+    if (tr.a < n && tr.b < n && tr.c < n) {
+      out.push([tr.a, tr.b, tr.c]);
+    }
+  }
+  return out;
+}
+
+function sampleBilinear(srcPx, srcW, srcH, sx, sy, outR, outG, outB, idx) {
+  const cx = Math.max(0, Math.min(srcW - 1.001, sx));
+  const cy = Math.max(0, Math.min(srcH - 1.001, sy));
+  const x0 = cx | 0, y0 = cy | 0;
+  const fx = cx - x0, fy = cy - y0;
+  const p00 = (y0 * srcW + x0) * 4;
+  const p10 = p00 + 4, p01 = p00 + srcW * 4, p11 = p01 + 4;
+  const k00 = (1 - fx) * (1 - fy), k10 = fx * (1 - fy), k01 = (1 - fx) * fy, k11 = fx * fy;
+  outR[idx] = srcPx[p00]     * k00 + srcPx[p10]     * k10 + srcPx[p01]     * k01 + srcPx[p11]     * k11;
+  outG[idx] = srcPx[p00 + 1] * k00 + srcPx[p10 + 1] * k10 + srcPx[p01 + 1] * k01 + srcPx[p11 + 1] * k11;
+  outB[idx] = srcPx[p00 + 2] * k00 + srcPx[p10 + 2] * k10 + srcPx[p01 + 2] * k01 + srcPx[p11 + 2] * k11;
+}
+
+function warpFaceMeshAI(srcPx, srcW, srcH, srcPtsNorm, dstPtsNorm, dstW, dstH, rx0, ry0, rw, rh, conform) {
   const n = rw * rh;
   const srcR = new Float32Array(n);
   const srcG = new Float32Array(n);
   const srcB = new Float32Array(n);
-  const meshHit = new Uint8Array(n);
 
-  const sPx = new Float32Array(468 * 2);
-  const dPx = new Float32Array(468 * 2);
-  for (let i = 0; i < 468; i++) {
-    sPx[i * 2]     = srcPtsNorm[i].x * srcW;
-    sPx[i * 2 + 1] = srcPtsNorm[i].y * srcH;
-    dPx[i * 2]     = dstPtsNorm[i].x * dstW - rx0;
-    dPx[i * 2 + 1] = dstPtsNorm[i].y * dstH - ry0;
+  // 1. Optimal Procrustes rigid similarity alignment (preserves Person A's true eye/nose/lip proportions!)
+  const sim = solveProcrustesSimilarity(srcPtsNorm, srcW, srcH, dstPtsNorm, dstW, dstH, rx0, ry0);
+
+  // Pre-fill entire ROI with smooth Procrustes sample so there can NEVER be a single missing/hole pixel!
+  for (let y = 0; y < rh; y++) {
+    const row = y * rw;
+    for (let x = 0; x < rw; x++) {
+      const sp = sim.inverse(x, y);
+      sampleBilinear(srcPx, srcW, srcH, sp.x, sp.y, srcR, srcG, srcB, row + x);
+    }
   }
 
-  const tris = ai.triangles;
+  // 2. Assemble curated ~80-point watertight control set with radial identity-preservation weights
+  const seen = new Set();
+  const srcCtrl = [];
+  const dstCtrl = [];
+
+  function addControl(idx, blendWeight) {
+    if (seen.has(idx) || idx >= srcPtsNorm.length || idx >= dstPtsNorm.length) return;
+    seen.add(idx);
+    const sx = srcPtsNorm[idx].x * srcW;
+    const sy = srcPtsNorm[idx].y * srcH;
+    const simPt = sim.forward(sx, sy);
+    const dx = dstPtsNorm[idx].x * dstW - rx0;
+    const dy = dstPtsNorm[idx].y * dstH - ry0;
+    // Blend smoothly between Person A's rigid Procrustes geometry and Person B's landmark position
+    srcCtrl.push({ x: sx, y: sy });
+    dstCtrl.push({
+      x: simPt.x + (dx - simPt.x) * blendWeight,
+      y: simPt.y + (dy - simPt.y) * blendWeight,
+    });
+  }
+
+  // Outer oval conforms 100% to Target B's jawline, cheeks, temples & forehead
+  for (const idx of ai.ovalLoop) addControl(idx, 1.0);
+  // Intermediate ring bridges rigid interior to Target B's contour smoothly
+  const midWeight = 0.52 + 0.48 * conform;
+  for (const idx of MID_RING_INDICES) addControl(idx, midWeight);
+  // Internal features preserve Person A's real identity (controlled by `conform`, default 18%)
+  for (const idx of FEATURE_CORE_INDICES) addControl(idx, conform);
+
+  // 3. Watertight 2D Bowyer-Watson Delaunay triangulation on destination control mesh (ZERO holes!)
+  const tris = delaunay2D(dstCtrl);
+
   for (let t = 0; t < tris.length; t++) {
-    const i0 = tris[t][0] * 2, i1 = tris[t][1] * 2, i2 = tris[t][2] * 2;
-    const dx0 = dPx[i0], dy0 = dPx[i0 + 1];
-    const dx1 = dPx[i1], dy1 = dPx[i1 + 1];
-    const dx2 = dPx[i2], dy2 = dPx[i2 + 1];
+    const [i0, i1, i2] = tris[t];
+    const dx0 = dstCtrl[i0].x, dy0 = dstCtrl[i0].y;
+    const dx1 = dstCtrl[i1].x, dy1 = dstCtrl[i1].y;
+    const dx2 = dstCtrl[i2].x, dy2 = dstCtrl[i2].y;
 
     const denom = (dy1 - dy2) * (dx0 - dx2) + (dx2 - dx1) * (dy0 - dy2);
     if (Math.abs(denom) < 0.25) continue;
     const invDenom = 1 / denom;
 
-    const sx0 = sPx[i0], sy0 = sPx[i0 + 1];
-    const sx1 = sPx[i1], sy1 = sPx[i1 + 1];
-    const sx2 = sPx[i2], sy2 = sPx[i2 + 1];
+    const sx0 = srcCtrl[i0].x, sy0 = srcCtrl[i0].y;
+    const sx1 = srcCtrl[i1].x, sy1 = srcCtrl[i1].y;
+    const sx2 = srcCtrl[i2].x, sy2 = srcCtrl[i2].y;
 
     const minX = Math.max(0, Math.floor(Math.min(dx0, dx1, dx2)));
     const maxX = Math.min(rw - 1, Math.ceil(Math.max(dx0, dx1, dx2)));
@@ -868,22 +1067,9 @@ function warpFaceMeshAI(srcPx, srcW, srcH, srcPtsNorm, dstPtsNorm, dstW, dstH, r
           const sum = u0 + u1 + u2 || 1;
           u0 /= sum; u1 /= sum; u2 /= sum;
 
-          let sx = u0 * sx0 + u1 * sx1 + u2 * sx2;
-          let sy = u0 * sy0 + u1 * sy1 + u2 * sy2;
-          sx = Math.max(0, Math.min(srcW - 1.001, sx));
-          sy = Math.max(0, Math.min(srcH - 1.001, sy));
-
-          const x0 = sx | 0, y0 = sy | 0;
-          const fx = sx - x0, fy = sy - y0;
-          const p00 = (y0 * srcW + x0) * 4;
-          const p10 = p00 + 4, p01 = p00 + srcW * 4, p11 = p01 + 4;
-          const k00 = (1 - fx) * (1 - fy), k10 = fx * (1 - fy), k01 = (1 - fx) * fy, k11 = fx * fy;
-
-          const idx = row + x;
-          srcR[idx] = srcPx[p00]     * k00 + srcPx[p10]     * k10 + srcPx[p01]     * k01 + srcPx[p11]     * k11;
-          srcG[idx] = srcPx[p00 + 1] * k00 + srcPx[p10 + 1] * k10 + srcPx[p01 + 1] * k01 + srcPx[p11 + 1] * k11;
-          srcB[idx] = srcPx[p00 + 2] * k00 + srcPx[p10 + 2] * k10 + srcPx[p01 + 2] * k01 + srcPx[p11 + 2] * k11;
-          meshHit[idx] = 1;
+          const sx = u0 * sx0 + u1 * sx1 + u2 * sx2;
+          const sy = u0 * sy0 + u1 * sy1 + u2 * sy2;
+          sampleBilinear(srcPx, srcW, srcH, sx, sy, srcR, srcG, srcB, row + x);
         }
         w0 += a0;
         w1 += a1;
@@ -891,12 +1077,11 @@ function warpFaceMeshAI(srcPx, srcW, srcH, srcPtsNorm, dstPtsNorm, dstW, dstH, r
     }
   }
 
-  return { srcR, srcG, srcB, meshHit };
+  return { srcR, srcG, srcB };
 }
 
-function buildPolygonMaskAI(dstPtsNorm, dstW, dstH, rx0, ry0, rw, rh, maskScale, meshHit) {
+function buildPolygonMaskAI(dstPtsNorm, dstW, dstH, rx0, ry0, rw, rh, maskScale) {
   const loop = ai.ovalLoop;
-  // Compute face centroid
   let cx = 0, cy = 0;
   for (const idx of loop) {
     cx += dstPtsNorm[idx].x * dstW - rx0;
@@ -905,7 +1090,6 @@ function buildPolygonMaskAI(dstPtsNorm, dstW, dstH, rx0, ry0, rw, rh, maskScale,
   cx /= loop.length;
   cy /= loop.length;
 
-  // Slightly protect top hairline so target bangs/hair stay natural
   const eyeMidY = ((dstPtsNorm[33].y + dstPtsNorm[263].y) * 0.5) * dstH - ry0;
 
   const maskCanvas = document.createElement('canvas');
@@ -920,8 +1104,8 @@ function buildPolygonMaskAI(dstPtsNorm, dstW, dstH, rx0, ry0, rw, rh, maskScale,
     const pt = dstPtsNorm[loop[i]];
     const px = pt.x * dstW - rx0;
     const py = pt.y * dstH - ry0;
-    // Slight inward pull on upper forehead so hair/bangs aren't pasted over
-    const extraPull = py < eyeMidY ? 0.96 : 1.0;
+    // Slight inward pull on upper forehead so target bangs/hair stay natural
+    const extraPull = py < eyeMidY ? 0.95 : 1.0;
     const sc = maskScale * extraPull;
     const vx = cx + (px - cx) * sc;
     const vy = cy + (py - cy) * sc;
@@ -935,7 +1119,7 @@ function buildPolygonMaskAI(dstPtsNorm, dstW, dstH, rx0, ry0, rw, rh, maskScale,
   const data = mctx.getImageData(0, 0, rw, rh).data;
   const binary = new Float32Array(rw * rh);
   for (let i = 0; i < rw * rh; i++) {
-    binary[i] = (data[i * 4] > 127 && meshHit[i]) ? 1 : 0;
+    binary[i] = data[i * 4] > 127 ? 1 : 0;
   }
   return binary;
 }
@@ -1055,15 +1239,9 @@ function performFaceSwap(rawSrcPhoto, dstPhoto, params) {
 
   let srcR, srcG, srcB, binaryMask;
   if (useAI) {
-    const warped = warpFaceMeshAI(srcPx, srcW, srcH, srcPts, dstPts, dstW, dstH, rx0, ry0, rw, rh);
+    const warped = warpFaceMeshAI(srcPx, srcW, srcH, srcPts, dstPts, dstW, dstH, rx0, ry0, rw, rh, params.conform);
     srcR = warped.srcR; srcG = warped.srcG; srcB = warped.srcB;
-    // Fill non-mesh background pixels with dst so blurs/gradients never see black borders
-    for (let i = 0; i < n; i++) {
-      if (!warped.meshHit[i]) {
-        srcR[i] = dstR[i]; srcG[i] = dstG[i]; srcB[i] = dstB[i];
-      }
-    }
-    binaryMask = buildPolygonMaskAI(dstPts, dstW, dstH, rx0, ry0, rw, rh, params.maskScale, warped.meshHit);
+    binaryMask = buildPolygonMaskAI(dstPts, dstW, dstH, rx0, ry0, rw, rh, params.maskScale);
   } else {
     const dFrame = getFaceFrame3(dstPhoto.landmarks3, dstW, dstH);
     const sPt1 = { x: srcPhoto.landmarks3.leftEye.x * srcW,  y: srcPhoto.landmarks3.leftEye.y * srcH };
@@ -1100,12 +1278,13 @@ function performFaceSwap(rawSrcPhoto, dstPhoto, params) {
     softMask[i] = distToEdge[i] > 0 ? smoothstep(0, featherPx, distToEdge[i]) : 0;
   }
 
-  // Stage A & B: Skin-Filtered CIE-LAB Color Match + 3D Spatial Illumination Relighting
+  // Stage A & B: Skin-Filtered CIE-LAB Color Match + 3D Spatial Illumination Relighting (with Sclera/Teeth protection)
   if (params.colorMatch > 0.001 || params.lightMatch > 0.001 || params.brightness !== 0) {
     const sLab = new Float32Array(n * 3);
     const dLab = new Float32Array(n * 3);
     const sL = new Float32Array(n), sA = new Float32Array(n), sB = new Float32Array(n);
     const dL = new Float32Array(n), dA = new Float32Array(n), dB = new Float32Array(n);
+    const whiteProtect = new Float32Array(n);
 
     let wSum = 0;
     let smL = 0, smA = 0, smB = 0, dmL = 0, dmA = 0, dmB = 0;
@@ -1118,9 +1297,14 @@ function performFaceSwap(rawSrcPhoto, dstPhoto, params) {
       sL[i] = sLab[o]; sA[i] = sLab[o + 1]; sB[i] = sLab[o + 2];
       dL[i] = dLab[o]; dA[i] = dLab[o + 1]; dB[i] = dLab[o + 2];
 
+      // Protect near-white neutral pixels (eye whites & teeth) from skin-tone tinting
+      const chroma = Math.hypot(sA[i], sB[i]);
+      const isWhite = smoothstep(64, 78, sL[i]) * (1 - smoothstep(7, 16, chroma));
+      whiteProtect[i] = 1 - 0.62 * isWhite;
+
       // Skin-luminance filter: ignore dark pupils/eyebrows/beards and bright white teeth when estimating skin tone
       const m = softMask[i];
-      if (m > 0.55 && sL[i] > 20 && sL[i] < 89 && dL[i] > 20 && dL[i] < 89) {
+      if (m > 0.55 && sL[i] > 22 && sL[i] < 86 && dL[i] > 22 && dL[i] < 86 && isWhite < 0.35) {
         wSum += m;
         smL += sL[i] * m; smA += sA[i] * m; smB += sB[i] * m;
         dmL += dL[i] * m; dmA += dA[i] * m; dmB += dB[i] * m;
@@ -1134,26 +1318,28 @@ function performFaceSwap(rawSrcPhoto, dstPhoto, params) {
       let svL = 0, svA = 0, svB = 0, dvL = 0, dvA = 0, dvB = 0;
       for (let i = 0; i < n; i++) {
         const m = softMask[i];
-        if (m > 0.55 && sL[i] > 20 && sL[i] < 89 && dL[i] > 20 && dL[i] < 89) {
+        if (m > 0.55 && sL[i] > 22 && sL[i] < 86 && dL[i] > 22 && dL[i] < 86 && whiteProtect[i] > 0.78) {
           svL += m * (sL[i] - smL) ** 2; svA += m * (sA[i] - smA) ** 2; svB += m * (sB[i] - smB) ** 2;
           dvL += m * (dL[i] - dmL) ** 2; dvA += m * (dA[i] - dmA) ** 2; dvB += m * (dB[i] - dmB) ** 2;
         }
       }
-      const rL = Math.max(0.72, Math.min(1.36, Math.sqrt(dvL / Math.max(1e-3, svL))));
-      const rA = Math.max(0.70, Math.min(1.38, Math.sqrt(dvA / Math.max(1e-3, svA))));
-      const rB = Math.max(0.70, Math.min(1.38, Math.sqrt(dvB / Math.max(1e-3, svB))));
+      const rL = Math.max(0.76, Math.min(1.30, Math.sqrt(dvL / Math.max(1e-3, svL))));
+      const rA = Math.max(0.74, Math.min(1.32, Math.sqrt(dvA / Math.max(1e-3, svA))));
+      const rB = Math.max(0.74, Math.min(1.32, Math.sqrt(dvB / Math.max(1e-3, svB))));
 
       const cm = params.colorMatch;
       for (let i = 0; i < n; i++) {
         if (binaryMask[i] < 0.5) continue;
-        sL[i] = sL[i] + (((sL[i] - smL) * rL + dmL) - sL[i]) * cm;
-        sA[i] = sA[i] + (((sA[i] - smA) * rA + dmA) - sA[i]) * cm;
-        sB[i] = sB[i] + (((sB[i] - smB) * rB + dmB) - sB[i]) * cm;
+        const wp = whiteProtect[i];
+        const cEff = cm * wp;
+        sL[i] = sL[i] + (((sL[i] - smL) * rL + dmL) - sL[i]) * (cm * (0.55 + 0.45 * wp));
+        sA[i] = sA[i] + (((sA[i] - smA) * rA + dmA) - sA[i]) * cEff;
+        sB[i] = sB[i] + (((sB[i] - smB) * rB + dmB) - sB[i]) * cEff;
       }
 
-      // Stage B: 3D Local Illumination & Ambient Color Bounce Relighting (Normalized Convolution)
+      // Stage B: Gentle 3D Local Illumination & Ambient Color Bounce Relighting (Normalized Convolution)
       if (params.lightMatch > 0.01) {
-        const lightRad = Math.max(10, Math.round(faceWidthPx * 0.16));
+        const lightRad = Math.max(12, Math.round(faceWidthPx * 0.18));
         const sLight = normalizedBlurInsideMask(sL, binaryMask, rw, rh, lightRad);
         const dLight = normalizedBlurInsideMask(dL, binaryMask, rw, rh, lightRad);
         const sLowA  = normalizedBlurInsideMask(sA, binaryMask, rw, rh, lightRad);
@@ -1162,15 +1348,16 @@ function performFaceSwap(rawSrcPhoto, dstPhoto, params) {
         const dLowB  = normalizedBlurInsideMask(dB, binaryMask, rw, rh, lightRad);
 
         const lm = params.lightMatch;
-        const lmChroma = lm * 0.55;
+        const lmChroma = lm * 0.45;
         for (let i = 0; i < n; i++) {
           if (binaryMask[i] < 0.5) continue;
-          const dDiffL = Math.max(-22, Math.min(22, dLight[i] - sLight[i]));
-          const dDiffA = Math.max(-10, Math.min(10, dLowA[i] - sLowA[i]));
-          const dDiffB = Math.max(-12, Math.min(12, dLowB[i] - sLowB[i]));
-          sL[i] += dDiffL * lm;
-          sA[i] += dDiffA * lmChroma;
-          sB[i] += dDiffB * lmChroma;
+          const wp = whiteProtect[i];
+          const dDiffL = Math.max(-18, Math.min(18, dLight[i] - sLight[i]));
+          const dDiffA = Math.max(-8,  Math.min(8,  dLowA[i]  - sLowA[i]));
+          const dDiffB = Math.max(-10, Math.min(10, dLowB[i]  - sLowB[i]));
+          sL[i] += dDiffL * lm * (0.65 + 0.35 * wp);
+          sA[i] += dDiffA * lmChroma * wp;
+          sB[i] += dDiffB * lmChroma * wp;
         }
       }
 
@@ -1914,6 +2101,7 @@ function bindSlider(input, readout, apply, format) {
     else drawAlignCanvas();
   });
 }
+bindSlider(el.rngConform, el.valConform, (v) => { state.params.conform    = Number(v) / 100; }, (v) => `${v}%`);
 bindSlider(el.rngColor,   el.valColor,   (v) => { state.params.colorMatch = Number(v) / 100; }, (v) => `${v}%`);
 bindSlider(el.rngLight,   el.valLight,   (v) => { state.params.lightMatch = Number(v) / 100; }, (v) => `${v}%`);
 bindSlider(el.rngScale,   el.valScale,   (v) => { state.params.maskScale  = Number(v) / 100; }, (v) => `${v}%`);

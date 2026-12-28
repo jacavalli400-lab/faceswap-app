@@ -225,9 +225,9 @@
             <span class="sliders-title">Motor de fusión</span>
             <div class="row-group">
               <div class="segmented compact">
-                <button data-bmode="poisson" type="button" class="seg-btn bmode-btn active">Poisson IA</button>
-                <button data-bmode="multiband" type="button" class="seg-btn bmode-btn">Multibanda</button>
-                <button data-bmode="classic" type="button" class="seg-btn bmode-btn">Clásico</button>
+                <button data-bmode="multiband" type="button" class="seg-btn bmode-btn active">Natural</button>
+                <button data-bmode="poisson" type="button" class="seg-btn bmode-btn">Poisson</button>
+                <button data-bmode="classic" type="button" class="seg-btn bmode-btn">Suave</button>
               </div>
               <label class="check-label">
                 <input id="chkFlip" type="checkbox" />
@@ -239,42 +239,50 @@
           <div class="sliders-grid">
             <label class="slider-item">
               <div class="slider-label-row">
-                <span>Igualar tono de piel (LAB)</span>
-                <span id="valColor" class="slider-val">92%</span>
+                <span>Adaptar expresión / forma</span>
+                <span id="valConform" class="slider-val">18%</span>
               </div>
-              <input id="rngColor" type="range" min="0" max="100" value="92" />
+              <input id="rngConform" type="range" min="0" max="100" value="18" />
             </label>
 
             <label class="slider-item">
               <div class="slider-label-row">
-                <span>Iluminación y sombras 3D</span>
-                <span id="valLight" class="slider-val">75%</span>
+                <span>Igualar tono de piel</span>
+                <span id="valColor" class="slider-val">86%</span>
               </div>
-              <input id="rngLight" type="range" min="0" max="100" value="75" />
+              <input id="rngColor" type="range" min="0" max="100" value="86" />
             </label>
 
             <label class="slider-item">
               <div class="slider-label-row">
-                <span>Ajuste de contorno facial</span>
-                <span id="valScale" class="slider-val">94%</span>
+                <span>Iluminación 3D local</span>
+                <span id="valLight" class="slider-val">42%</span>
               </div>
-              <input id="rngScale" type="range" min="78" max="106" value="94" />
+              <input id="rngLight" type="range" min="0" max="100" value="42" />
+            </label>
+
+            <label class="slider-item">
+              <div class="slider-label-row">
+                <span>Tamaño del contorno</span>
+                <span id="valScale" class="slider-val">92%</span>
+              </div>
+              <input id="rngScale" type="range" min="78" max="104" value="92" />
             </label>
 
             <label class="slider-item">
               <div class="slider-label-row">
                 <span>Suavizado de bordes</span>
-                <span id="valFeather" class="slider-val">38%</span>
+                <span id="valFeather" class="slider-val">44%</span>
               </div>
-              <input id="rngFeather" type="range" min="10" max="90" value="38" />
+              <input id="rngFeather" type="range" min="12" max="90" value="44" />
             </label>
 
             <label class="slider-item">
               <div class="slider-label-row">
                 <span>Nitidez de detalles</span>
-                <span id="valSharp" class="slider-val">30%</span>
+                <span id="valSharp" class="slider-val">25%</span>
               </div>
-              <input id="rngSharp" type="range" min="0" max="100" value="30" />
+              <input id="rngSharp" type="range" min="0" max="100" value="25" />
             </label>
 
             <label class="slider-item">
@@ -285,7 +293,7 @@
               <input id="rngOpacity" type="range" min="0" max="100" value="100" />
             </label>
 
-            <label class="slider-item slider-full">
+            <label class="slider-item">
               <div class="slider-label-row">
                 <span>Brillo de la cara</span>
                 <span id="valBright" class="slider-val">0</span>
